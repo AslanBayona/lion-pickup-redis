@@ -1,0 +1,37 @@
+# =============================================================================
+# Lion Pick Up - Estructura de la base no relacional (Redis, clave-valor)
+# Ejecutable con:  redis-cli -u "$REDIS_ADMIN_URL" < redis/estructura.redis
+# Redis no tiene esquema: este archivo documenta cada tipo de clave con un
+# ejemplo real. La carga completa la hace "python seed.py" desde PostgreSQL.
+# =============================================================================
+
+# --- Copia de catalogo (sin TTL; fuente de verdad: PostgreSQL) ---------------
+HSET lpu:business:n001 nombre "Cafeteria Central" tipo fijo verificado 1
+SADD lpu:businesses n001
+# stock = disponible para apartar = stock fisico (PG) - unidades apartadas
+HSET lpu:product:p001 nombre "Sandwich de jamon" business_id n001 precio 48.0 stock 25
+SADD lpu:business:n001:products p001
+
+# --- Sesion (Hash + TTL 30 min) y sus tokens por usuario (Set) ---------------
+HSET lpu:session:ejemplotoken user_id u001 nombre Aslan rol usuario login_at 1764360000
+EXPIRE lpu:session:ejemplotoken 1800
+SADD lpu:user:u001:sessions ejemplotoken
+EXPIRE lpu:user:u001:sessions 1800
+
+# --- Carrito (Hash producto -> cantidad, TTL 1 h desde la ultima actividad) ---
+HINCRBY lpu:cart:u001 p001 2
+EXPIRE lpu:cart:u001 3600
+
+# --- Apartado: lo crea un script Lua atomico (app/orders.py::_LUA_CREAR) -----
+#   lpu:hold:{folio}        Hash  TTL 900 s  estado apartado|liberando
+#   lpu:hold:{folio}:items  String JSON SIN TTL (para devolver stock al vencer)
+#   lpu:holds               Set de folios pendientes (token de reconciliacion)
+#   lpu:seq:order           String contador (INCR)
+
+# --- Pedido liberado (tras COMMIT en PostgreSQL) -----------------------------
+#   lpu:order:{folio}        Hash sin TTL
+#   lpu:user:{id}:orders     List (LPUSH + LTRIM 0 9: ultimos 10)
+ZINCRBY lpu:ranking:products 2 p001
+
+# --- Limpieza del ejemplo -----------------------------------------------------
+DEL lpu:session:ejemplotoken lpu:user:u001:sessions lpu:cart:u001

@@ -1,0 +1,33 @@
+# =============================================================================
+# Lion Pick Up - Usuarios ACL de Redis (formato aclfile de Redis 6+)
+#
+# Las contrasenas NO estan aqui: ${VARIABLE} se sustituye desde el entorno
+# (.env) al aplicar el archivo con:
+#
+#     python redis/aplicar_acl.py            # aplica con ACL SETUSER
+#     python redis/aplicar_acl.py --mostrar  # imprime los comandos con
+#                                            # contrasenas ocultas, sin aplicar
+#
+# Equivale a ejecutar en redis-cli, autenticado como administrador:
+#     ACL SETUSER lpu_app reset on >CONTRASENA ~lpu:* resetchannels -@all +hget ...
+#
+# Redis Cloud: el plan administrado no permite ACL SETUSER desde el cliente.
+# En el panel: Data Access Control -> Roles -> "New role" y pega como regla
+# ACL la parte que va despues de la contrasena (por ejemplo
+# "~lpu:* -@all +hget ..."); luego en Users crea el usuario y asignale el rol.
+# =============================================================================
+
+# Administrador: todo (mantenimiento, respaldos con restauracion, FLUSH en demo).
+user lpu_admin reset on >${REDIS_ADMIN_PASSWORD} ~* &* +@all
+
+# Aplicacion: solo el namespace lpu:* y solo los comandos que usa el codigo.
+# Sin FLUSHALL, KEYS, CONFIG, DEBUG, ACL ni SHUTDOWN.
+user lpu_app reset on >${REDIS_APP_PASSWORD} ~lpu:* resetchannels -@all +ping +info +client|setinfo +multi +exec +discard +eval +exists +del +expire +persist +ttl +type +scan +get +set +incr +incrby +hset +hget +hmget +hgetall +hincrby +hdel +sadd +srem +smembers +zadd +zincrby +zrevrange +zrevrank +zscore +zrem +lpush +ltrim +lrange
+
+# Solo lectura: reportes y respaldo logico (export). No puede escribir ni
+# ejecutar scripts (un script podria escribir).
+user lpu_lectura reset on >${REDIS_LECTURA_PASSWORD} ~lpu:* resetchannels -@all +ping +info +client|setinfo +exists +ttl +pttl +type +scan +get +hgetall +hget +smembers +zrange +zrevrange +zscore +lrange
+
+# Usuario por omision deshabilitado: nadie entra sin credenciales propias.
+# (Aplicar SOLO despues de comprobar que lpu_admin funciona.)
+user default off

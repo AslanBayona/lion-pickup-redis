@@ -1,6 +1,6 @@
 """Interfaz de linea de comandos (menu) para la demostracion en vivo."""
 
-from . import analytics, cart, catalog, config, db, keys, orders, sessions
+from . import analytics, cart, catalog, config, db, demo, keys, orders, pg, sessions, sync
 
 LINEA = "-" * 62
 
@@ -28,15 +28,18 @@ class App:
     def __init__(self) -> None:
         self.token: str | None = None
         self.user_id: str | None = None
+        self.folio: str = "LPU00001"  # ultimo apartado creado en esta consola
 
     # --- Sesiones -----------------------------------------------------------
 
     def iniciar_sesion(self) -> None:
-        _titulo("Iniciar sesion (CREATE sobre Redis)")
+        _titulo("Iniciar sesion (usuario en PostgreSQL, sesion en Redis)")
         user_id = _pedir("ID de usuario", "u001")
-        nombre = _pedir("Nombre", "Aslan")
-        rol = _pedir("Rol (usuario/negocio)", "usuario")
-        self.token = sessions.login(user_id, nombre, rol)
+        usuario = pg.get_usuario(user_id)
+        if usuario is None:
+            print("No existe ese usuario en PostgreSQL (lpu.usuarios).")
+            return
+        self.token = sessions.login(user_id, usuario["nombre"], usuario["rol"])
         self.user_id = user_id
         print(f"\nSesion creada. Token: {self.token}")
         print(f"Clave en Redis: {keys.session(self.token)}")
@@ -104,32 +107,42 @@ class App:
             )
 
     def alta_producto(self) -> None:
-        _titulo("Alta/actualizacion de producto (CREATE/UPDATE)")
+        _titulo("Alta/actualizacion de producto (PostgreSQL como lpu_admin -> Redis)")
         product_id = _pedir("ID del producto", "p999")
         business_id = _pedir("ID del negocio", "n001")
         nombre = _pedir("Nombre", "Producto nuevo")
         precio = float(_pedir("Precio", "35"))
-        stock = _pedir_entero("Stock", 10)
-        catalog.upsert_product(product_id, business_id, nombre, precio, stock)
-        print(f"Guardado en {keys.product(product_id)}")
+        stock = _pedir_entero("Stock inicial (solo alta)", 10)
+        pg.guardar_producto(product_id, business_id, nombre, precio, stock)
+        sync.sync_product(pg.get_producto(product_id))
+        print(f"Guardado en lpu.productos y en {keys.product(product_id)}")
 
     def cambiar_precio(self) -> None:
-        _titulo("Cambiar precio (UPDATE de un campo del Hash)")
+        _titulo("Cambiar precio (UPDATE en PostgreSQL + HSET en Redis)")
         product_id = _pedir("ID del producto", "p001")
         precio = float(_pedir("Nuevo precio", "40"))
-        print("Actualizado." if catalog.update_price(product_id, precio) else "No existe.")
+        if not pg.cambiar_precio(product_id, precio):
+            print("No existe.")
+            return
+        catalog.update_price(product_id, precio)
+        print("Actualizado en ambas bases.")
 
     def ajustar_stock(self) -> None:
-        _titulo("Ajustar inventario (HINCRBY atomico)")
+        _titulo("Reabastecer / ajustar (transaccion + kardex en PostgreSQL, HINCRBY en Redis)")
         product_id = _pedir("ID del producto", "p001")
         delta = _pedir_entero("Cantidad (+/-)", 5)
-        nuevo = catalog.adjust_stock(product_id, delta)
-        print(f"Nuevo stock: {nuevo}" if nuevo is not None else "No existe.")
+        fisico = pg.reabastecer(product_id, delta)
+        disponible = catalog.adjust_stock(product_id, delta)
+        print(f"Stock fisico (PostgreSQL): {fisico} | disponible para apartar (Redis): {disponible}")
 
     def borrar_producto(self) -> None:
-        _titulo("Eliminar producto (DELETE)")
+        _titulo("Eliminar producto (baja logica en PostgreSQL, DEL en Redis)")
         product_id = _pedir("ID del producto", "p999")
-        print("Eliminado." if catalog.delete_product(product_id) else "No existe.")
+        if not pg.desactivar_producto(product_id):
+            print("No existe.")
+            return
+        catalog.delete_product(product_id)
+        print("Desactivado en PostgreSQL y eliminado de Redis.")
 
     # --- Carrito ------------------------------------------------------------
 
@@ -195,13 +208,14 @@ class App:
         if "error" in resultado:
             print(resultado["error"])
             return
-        print(f"Folio: {resultado['order_id']}")
+        self.folio = resultado["order_id"]
+        print(f"Folio: {self.folio}")
         print(f"Total: ${resultado['total']:.2f}")
         print(f"El apartado expira en {resultado['expira_en']} s.")
 
     def ver_apartado(self) -> None:
         _titulo("Consultar apartado (HGETALL + TTL)")
-        order_id = _pedir("Folio", "LPU00001")
+        order_id = _pedir("Folio", self.folio)
         datos = orders.get_hold(order_id)
         if datos is None:
             print("No existe: ya se libero, se cancelo o expiro por TTL.")
@@ -214,26 +228,31 @@ class App:
             print(f"    - {item['product_id']} x {item['cantidad']}")
 
     def liberar_apartado(self) -> None:
-        _titulo("Liberar pedido (ZINCRBY ranking + LPUSH historial)")
-        order_id = _pedir("Folio", "LPU00001")
-        resultado = orders.release_hold(order_id)
+        _titulo("Liberar pedido (transaccion PostgreSQL + ranking/historial Redis)")
+        order_id = _pedir("Folio", self.folio)
+        try:
+            resultado = orders.release_hold(order_id)
+        except pg.StockInsuficiente as error:
+            print(f"ROLLBACK en PostgreSQL: {error}. El apartado sigue vigente.")
+            return
         if resultado is None:
-            print("No existe el apartado.")
+            print("No existe el apartado, ya se libero/cancelo o lo esta liberando otro proceso.")
             return
         print(f"Pedido {resultado['order_id']} liberado por ${resultado['total']:.2f}")
+        print("Guardado en lpu.pedidos, lpu.pedido_lineas y lpu.movimientos_inventario.")
 
     def cancelar_apartado(self) -> None:
         _titulo("Cancelar apartado (devuelve inventario)")
-        order_id = _pedir("Folio", "LPU00001")
+        order_id = _pedir("Folio", self.folio)
         print("Cancelado." if orders.cancel_hold(order_id) else "No existe.")
 
     def reconciliar(self) -> None:
-        _titulo("Reconciliar apartados vencidos (SMEMBERS + EXISTS)")
+        _titulo("Reconciliar apartados vencidos (devuelve inventario, script Lua)")
         vencidos = orders.reconcile_expired_holds()
         if not vencidos:
             print("Sin apartados vencidos.")
             return
-        print(f"Apartados vencidos depurados: {', '.join(vencidos)}")
+        print(f"Inventario devuelto de: {', '.join(vencidos)}")
 
     def historial(self) -> None:
         if not self._requiere_sesion():
@@ -285,9 +304,102 @@ class App:
             print(f"  {campo}: {valor}")
 
 
+class AppRelacional(App):
+    """Pantallas de PostgreSQL, concurrencia y respaldo."""
+
+    def pg_productos(self) -> None:
+        _titulo("Productos: stock fisico (PostgreSQL) vs disponible (Redis)")
+        for p in pg.productos():
+            r = catalog.get_product(p["product_id"]) or {}
+            print(f"  {p['product_id']:<6} {p['nombre']:<24} ${p['precio']:>7} "
+                  f"| fisico {p['stock']:>3} | disponible {r.get('stock', '-'):>3}")
+
+    def pg_pedidos(self) -> None:
+        _titulo("Pedidos del usuario en PostgreSQL (idx_pedidos_usuario_fecha)")
+        user_id = _pedir("ID de usuario", self.user_id or "u001")
+        pedidos = pg.pedidos_usuario(user_id)
+        if not pedidos:
+            print("Sin pedidos.")
+            return
+        for p in pedidos:
+            print(f"  {p['folio']} | ${p['total']:>8} | {p['estado']:<9} | {p['creado_en']:%Y-%m-%d %H:%M}")
+        folio = _pedir("Folio para ver detalle (enter = ninguno)", "")
+        for l in pg.detalle_pedido(folio) if folio else []:
+            print(f"    {l['product_id']} {l['producto']:<24} {l['cantidad']} x "
+                  f"${l['precio_unitario']} = ${l['importe']}")
+
+    def pg_ventas(self) -> None:
+        _titulo("Ventas por negocio (vista lpu.v_ventas_por_negocio)")
+        for v in pg.ventas_por_negocio():
+            print(f"  {v['negocio']:<20} pedidos {v['pedidos']:>3} | unidades {v['unidades']:>4} "
+                  f"| ${v['ingresos']:>9}")
+
+    def pg_kardex(self) -> None:
+        _titulo("Kardex de inventario (lpu.movimientos_inventario)")
+        product_id = _pedir("ID del producto", "p001")
+        for m in pg.kardex(product_id):
+            print(f"  {m['creado_en']:%Y-%m-%d %H:%M} | {m['tipo']:<8} | {m['cantidad']:>5} "
+                  f"| pedido {m['pedido_id'] or '-'} | {m['usuario_bd']}")
+
+    def pg_explain(self) -> None:
+        _titulo("EXPLAIN ANALYZE: historial de pedidos de un usuario")
+        for linea in pg.explain(
+            "SELECT folio, total FROM lpu.pedidos WHERE user_id = %s "
+            "ORDER BY creado_en DESC LIMIT 10", (self.user_id or "u001",), sin_seqscan=True,
+        ):
+            print(f"  {linea}")
+
+    def sincronizar(self) -> None:
+        _titulo("Sincronizar catalogo PostgreSQL -> Redis")
+        r = sync.sync_from_postgres()
+        print(f"Productos: {r['productos']} | ranking: {r['ranking']} | folio >= LPU{r['folio']:05d}")
+
+    def pg_estado(self) -> None:
+        _titulo("Estado de la conexion a PostgreSQL")
+        for campo, valor in pg.server_info().items():
+            print(f"  {campo}: {valor}")
+
+    def demo_redis(self) -> None:
+        _titulo("Concurrencia Redis: N clientes apartan la ULTIMA unidad")
+        n = _pedir_entero("Clientes simultaneos", 10)
+        r = demo.redis_ultima_unidad(n)
+        print(f"  Apartados exitosos: {len(r['ganadores'])} de {r['hilos']} {r['ganadores']}")
+        print(f"  Stock final: {r['stock_final']} (nunca negativo)")
+        print(f"  Doble cancelacion simultanea: {r['cancelaciones_exitosas']} exitosa, "
+              f"stock devuelto -> {r['stock_tras_cancelar']}")
+
+    def demo_postgres(self) -> None:
+        _titulo("Concurrencia PostgreSQL: N transacciones compran la ULTIMA unidad")
+        n = _pedir_entero("Transacciones simultaneas", 5)
+        r = demo.postgres_ultima_unidad(n)
+        for i, resultado in enumerate(r["resultados"]):
+            print(f"  T{i + 1}: {resultado}")
+        print(f"  Vendidas: {r['vendidos']} | stock final: {r['stock_final']}")
+
+    def demo_bloqueo(self) -> None:
+        _titulo("SELECT ... FOR UPDATE: la transaccion B espera a la A")
+        r = demo.postgres_bloqueo(3.0)
+        print(f"  A retuvo el candado {r['candado_a_s']} s; B espero {r['espera_b']} s.")
+
+    def respaldar(self) -> None:
+        _titulo("Respaldo de ambas bases (pg_dump + export Redis)")
+        import respaldo  # modulo de la raiz del proyecto
+        respaldo.respaldar_postgres()
+        respaldo.respaldar_redis()
+
+    def listar_respaldos(self) -> None:
+        _titulo("Respaldos disponibles")
+        import respaldo
+        archivos = sorted(respaldo.RAIZ.glob("*/*"))
+        for archivo in archivos:
+            print(f"  {archivo}  {archivo.stat().st_size:>10} bytes")
+        if not archivos:
+            print("Sin respaldos todavia.")
+
+
 MENU = """
 ==============================================================
-  LION PICK UP - Capa de sesiones y apartados (Redis Cloud)
+  LION PICK UP - PostgreSQL (permanente) + Redis Cloud (efimero)
 ==============================================================
   SESIONES                      CARRITO
    1. Iniciar sesion             10. Agregar producto
@@ -307,23 +419,33 @@ MENU = """
                                  30. Top de productos
                                  31. Inventario bajo
                                  32. Claves con TTL
-                                 33. Estado del servidor
+                                 33. Estado del servidor Redis
+  POSTGRESQL
+  40. Productos fisico/disponible  44. Plan de ejecucion (EXPLAIN)
+  41. Pedidos de un usuario        45. Sincronizar PG -> Redis
+  42. Ventas por negocio (vista)   46. Estado del servidor PG
+  43. Kardex de un producto
+  CONCURRENCIA Y RESPALDO
+  50. Demo concurrencia Redis      53. Respaldar ambas bases
+  51. Demo concurrencia PG         54. Listar respaldos
+  52. Demo bloqueo FOR UPDATE
    0. Salir
 """
 
 
 def main() -> None:
     """Punto de entrada del menu."""
-    print("Conectando a la instancia de Redis en la nube...")
+    print("Conectando a Redis Cloud y a PostgreSQL...")
     try:
         db.ping()
+        info = pg.server_info()
     except Exception as error:  # noqa: BLE001
         print(f"\nNo se pudo conectar: {error}")
-        print("Revisa las credenciales del archivo .env")
+        print("Revisa REDIS_URL y PG_DSN en el archivo .env")
         return
-    print("Conexion establecida.")
+    print(f"Conexion establecida. PostgreSQL como {info['usuario']} (SSL: {info['ssl']}).")
 
-    app = App()
+    app = AppRelacional()
     acciones = {
         "1": app.iniciar_sesion,
         "2": app.ver_sesion,
@@ -350,6 +472,18 @@ def main() -> None:
         "31": app.inventario_bajo,
         "32": app.expiraciones,
         "33": app.estado_servidor,
+        "40": app.pg_productos,
+        "41": app.pg_pedidos,
+        "42": app.pg_ventas,
+        "43": app.pg_kardex,
+        "44": app.pg_explain,
+        "45": app.sincronizar,
+        "46": app.pg_estado,
+        "50": app.demo_redis,
+        "51": app.demo_postgres,
+        "52": app.demo_bloqueo,
+        "53": app.respaldar,
+        "54": app.listar_respaldos,
     }
 
     while True:

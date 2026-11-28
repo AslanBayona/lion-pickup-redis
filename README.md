@@ -1,15 +1,19 @@
-# Lion Pick Up — Capa de sesiones, carritos y apartados en Redis Cloud
+# Lion Pick Up — PostgreSQL + Redis Cloud
 
-Aplicación de consola en Python conectada a una base de datos **NoSQL
-clave-valor (Redis) alojada en la nube**. Gestiona el tramo de alta
-rotación de una plataforma de pedidos *pick up* universitaria: sesiones de
-usuario, carritos, apartados de inventario con expiración automática y
-ranking de productos más vendidos.
+Aplicación de consola en Python para una plataforma universitaria de pedidos
+*pick up*. Usa **dos bases de datos remotas**:
+
+- **PostgreSQL** (relacional): negocios, usuarios, productos con existencia
+  física, pedidos, líneas y kardex de inventario.
+- **Redis Cloud** (NoSQL clave-valor): sesiones, carritos, apartados con
+  expiración automática, ranking de ventas y copia rápida del catálogo.
 
 **Autor:** Aslan Francisco Hernández Bayona — matrícula 549586
-**Materia:** Bases de Datos NoSQL — Universidad Anáhuac Mayab
-**Modelo NoSQL:** Clave-Valor (Redis)
-**Servicio en la nube:** Redis Cloud (plan gratuito, Managed Service)
+**Materia:** Base de datos avanzadas — Universidad Anáhuac Mayab
+**Profesor:** Fernando de Jesús Martínez Chacón
+
+El diseño (concurrencia, aislamiento, seguridad, respaldo, diccionario de
+datos) está en [DISENO.md](DISENO.md).
 
 ---
 
@@ -18,164 +22,130 @@ ranking de productos más vendidos.
 | Requisito | Versión |
 |---|---|
 | Python | 3.10 o superior |
-| pip | incluido con Python |
-| Cuenta en Redis Cloud | plan gratuito (30 MB) |
+| PostgreSQL | 14 o superior, accesible por red (Neon, Supabase, Azure, RDS o propio) |
+| Cliente `psql`, `pg_dump`, `pg_restore` | misma versión mayor que el servidor o más nueva |
+| Redis Cloud | plan gratuito (30 MB) |
 
-Librerías (se instalan con `requirements.txt`):
+## 2. Preparar las bases de datos
 
-- `redis` — driver oficial de Redis para Python (redis-py)
-- `python-dotenv` — carga de credenciales desde `.env`
-- `fakeredis` — solo para las pruebas automáticas (opcional)
+### 2.1 Redis Cloud
 
----
+1. Crea una base en <https://redis.io/cloud/> (plan **Free 30MB**).
+2. En **Data Access Control → Roles** crea tres roles con las reglas de
+   [`redis/acl.txt`](redis/acl.txt) (la parte después de la contraseña) y en
+   **Users** crea `lpu_admin`, `lpu_app` y `lpu_lectura` con su rol.
+   En un Redis propio: `python redis/aplicar_acl.py`.
+3. Copia el endpoint público a `REDIS_URL` usando el usuario `lpu_app`.
 
-## 2. Crear la base de datos en la nube
+### 2.2 PostgreSQL
 
-1. Entra a <https://redis.io/cloud/> y crea una cuenta gratuita.
-2. Crea una base de datos nueva (**New database**) con el plan **Free 30MB**.
-3. Elige proveedor y región (por ejemplo AWS / us-east-1).
-4. Al terminar, copia del panel **Connect → Redis client**:
-   - *Public endpoint* (host y puerto)
-   - *Username* (normalmente `default`)
-   - *Password*
+```powershell
+# Variables con las contrasenas (o defínelas en .env y cárgalas)
+$env:PG_ADMIN_PASSWORD="..."; $env:PG_APP_PASSWORD="..."; $env:PG_LECTURA_PASSWORD="..."
+$SU = "postgresql://postgres@HOST:5432"   # superusuario / dueño del servidor
 
-No se usa `localhost` en ningún momento: la aplicación siempre se conecta
-al endpoint público del servicio administrado.
+psql "$SU/postgres" -c "CREATE DATABASE lionpickup"
+psql "$SU/lionpickup?sslmode=require" -f sql/01_esquema.sql
+psql "$SU/lionpickup?sslmode=require" -v admin_pw="$env:PG_ADMIN_PASSWORD" -v app_pw="$env:PG_APP_PASSWORD" -v lectura_pw="$env:PG_LECTURA_PASSWORD" -f sql/02_usuarios_roles.sql
+psql "$SU/lionpickup?sslmode=require" -f sql/03_datos_prueba.sql
+```
 
----
+Servidor propio: aplica [`sql/pg_hba_ejemplo.conf`](sql/pg_hba_ejemplo.conf)
+(solo conexiones SSL con SCRAM).
 
 ## 3. Instalación
 
-```bash
-# 1. Clonar el repositorio
-git clone <URL-DEL-REPOSITORIO>
-cd lion-pickup-redis
-
-# 2. Crear y activar un entorno virtual
+```powershell
 python -m venv venv
-# Windows
 venv\Scripts\activate
-# Linux / macOS
-source venv/bin/activate
-
-# 3. Instalar dependencias
 pip install -r requirements.txt
-
-# 4. Configurar credenciales
-copy .env.example .env      # Windows
-# cp .env.example .env      # Linux / macOS
+copy .env.example .env      # y llena las cadenas de conexión
 ```
 
-Edita `.env` y pega la cadena de conexión de Redis Cloud:
+`.env` está en `.gitignore`. Ningún archivo del repositorio contiene
+contraseñas reales.
 
-```
-REDIS_URL=redis://default:TU_PASSWORD@redis-12345.c123.us-east-1-1.ec2.redns.redis-cloud.com:12345
-SESSION_TTL=1800
-CART_TTL=3600
-HOLD_TTL=900
-```
-
-> `.env` está en `.gitignore`: las credenciales nunca se suben al
-> repositorio. El código lee todo mediante variables de entorno.
-
----
+> **Windows con Control inteligente de aplicaciones**: si `import psycopg`
+> falla con *"Una directiva de Control de aplicaciones bloqueó este archivo"*,
+> agrega `C:\Program Files\PostgreSQL\<versión>\bin` al `PATH`; psycopg usa
+> entonces la `libpq.dll` firmada de PostgreSQL.
 
 ## 4. Ejecución
 
-```bash
-# 1. Poblar la base de datos (seeding)
-python seed.py
-
-#    Para borrar todo el namespace lpu:* y recargar desde cero:
-python seed.py --limpiar
-
-# 2. Iniciar la aplicación
-python main.py
+```powershell
+python seed.py --limpiar   # carga Redis desde PostgreSQL
+python main.py             # menú
+python respaldo.py         # respaldo de ambas bases
 ```
 
-El menú se divide en cuatro bloques: **Sesiones**, **Catálogo**,
-**Apartados y pedidos** y **Analítica**.
-
-### Recorrido sugerido para la demostración en vivo
+### Recorrido sugerido para el video
 
 | Paso | Opción | Qué demuestra |
 |---|---|---|
-| 1 | `33` Estado del servidor | La conexión es remota (versión, memoria, clientes) |
-| 2 | `1` Iniciar sesión | CREATE con `HSET` + `EXPIRE` (TTL de 30 min) |
-| 3 | `2` Consultar sesión | READ con `HGETALL` + `TTL` contando hacia atrás |
-| 4 | `7` Productos | SCAN sobre el namespace `lpu:product:*` |
-| 5 | `10` / `11` Carrito | `HINCRBY` y renovación de TTL por actividad |
-| 6 | `14` Ajustar inventario | `HINCRBY` atómico |
-| 7 | `20` Crear apartado | Reserva de stock con expiración de 15 min |
-| 8 | `32` Claves con TTL | Todas las claves efímeras y su cuenta regresiva |
-| 9 | `22` Liberar pedido | `ZINCRBY` al ranking + `LPUSH`/`LTRIM` al historial |
-| 10 | `30` Top de productos | `ZREVRANGE WITHSCORES` |
-| 11 | `24` Reconciliar vencidos | Qué pasa con un apartado que expiró |
+| 1 | `33` / `46` | Conexión remota a Redis Cloud y a PostgreSQL (servidor, usuario, SSL) |
+| 2 | `1` Iniciar sesión `u001` | Usuario leído de PostgreSQL, sesión en Redis con TTL |
+| 3 | `10` Agregar al carrito | `HINCRBY` + `EXPIRE` |
+| 4 | `20` Crear apartado | Script Lua atómico: verifica y reserva stock |
+| 5 | `40` Productos | Stock físico (PG) vs disponible (Redis) |
+| 6 | `22` Liberar pedido | Transacción en PostgreSQL + ranking en Redis |
+| 7 | `22` otra vez | Segunda liberación rechazada |
+| 8 | `41` / `43` | Pedido, líneas y kardex en PostgreSQL |
+| 9 | `9` Cambiar precio | Con `lpu_admin` funciona; con `PG_ADMIN_DSN` apuntando a `lpu_app` → *permission denied* |
+| 10 | `50` / `51` / `52` | Concurrencia: 1 ganador por la última unidad; `FOR UPDATE` hace esperar |
+| 11 | `24` Reconciliar | Devuelve el inventario de apartados vencidos |
+| 12 | `44` | `EXPLAIN ANALYZE` usando `idx_pedidos_usuario_fecha` |
+| 13 | `53` / `54` | Respaldo `pg_dump` + export de Redis |
 
----
+Seguridad de Redis en vivo (con `redis-cli` o RedisInsight conectado como
+`lpu_app`): `FLUSHALL` → `NOPERM`; `SET otra:clave 1` → `NOPERM`.
 
-## 5. Estructura del repositorio
+Restauración:
+
+```powershell
+python respaldo.py restaurar-postgres respaldos\postgres\lionpickup_AAAAMMDD_HHMMSS.dump
+python respaldo.py restaurar-redis respaldos\redis\lpu_AAAAMMDD_HHMMSS.json.gz
+```
+
+## 5. Estructura
 
 ```
 lion-pickup-redis/
-├── main.py              # Punto de entrada
-├── seed.py              # Script de carga inicial (seeding)
-├── requirements.txt
-├── .env.example         # Plantilla de credenciales
-├── .gitignore
-├── README.md
+├── main.py                 # Punto de entrada (menú)
+├── seed.py                 # Carga Redis desde PostgreSQL
+├── respaldo.py             # Respaldo / restauración de ambas bases
+├── DISENO.md               # Documento de diseño
+├── sql/
+│   ├── 01_esquema.sql      # Tablas, PK/FK, CHECK, índices, vistas
+│   ├── 02_usuarios_roles.sql
+│   ├── 03_datos_prueba.sql
+│   └── pg_hba_ejemplo.conf
+├── redis/
+│   ├── acl.txt             # Usuarios ACL (contraseñas por variable)
+│   ├── aplicar_acl.py      # ACL SETUSER desde acl.txt
+│   └── estructura.redis    # Tipos de clave con ejemplos
 ├── app/
-│   ├── config.py        # Variables de entorno y políticas de TTL
-│   ├── keys.py          # Convención de nombres de claves (namespaces)
-│   ├── db.py            # Conexión única al servicio en la nube
-│   ├── sessions.py      # Sesiones con expiración
-│   ├── catalog.py       # Negocios y productos
-│   ├── cart.py          # Carrito de compra
-│   ├── orders.py        # Apartados y pedidos liberados
-│   ├── analytics.py     # Ranking, inventario bajo, claves con TTL
-│   └── cli.py           # Menú de consola
-└── tests/
-    └── smoke_test.py    # 36 verificaciones automáticas
+│   ├── config.py  keys.py  db.py
+│   ├── pg.py               # PostgreSQL: transacciones, FOR UPDATE, consultas
+│   ├── orders.py           # Apartados con scripts Lua atómicos
+│   ├── sync.py             # Reconciliación PostgreSQL -> Redis
+│   ├── demo.py             # Demostraciones de concurrencia
+│   ├── sessions.py  cart.py  catalog.py  analytics.py
+│   └── cli.py
+└── tests/smoke_test.py     # 57 verificaciones (ambas bases)
 ```
 
----
+## 6. Pruebas automáticas
 
-## 6. Modelo de claves
+Necesita una base PostgreSQL **de prueba** cargada con los tres scripts
+(la prueba escribe pedidos). Redis se simula en memoria con los ACL reales.
 
-| Clave | Estructura | TTL | Contenido |
-|---|---|---|---|
-| `lpu:session:{token}` | Hash | 1800 s | `user_id`, `nombre`, `rol`, `login_at` |
-| `lpu:user:{id}:sessions` | Set | 1800 s | Tokens activos del usuario |
-| `lpu:cart:{user_id}` | Hash | 3600 s | `product_id` → cantidad |
-| `lpu:product:{id}` | Hash | — | `nombre`, `business_id`, `precio`, `stock` |
-| `lpu:business:{id}` | Hash | — | `nombre`, `tipo`, `verificado` |
-| `lpu:business:{id}:products` | Set | — | `product_id` del negocio |
-| `lpu:businesses` | Set | — | Índice de negocios |
-| `lpu:hold:{order_id}` | Hash | 900 s | Apartado pendiente con sus items |
-| `lpu:holds` | Set | — | Folios emitidos (para reconciliar vencidos) |
-| `lpu:order:{order_id}` | Hash | — | Pedido liberado |
-| `lpu:user:{id}:orders` | List | — | Últimos 10 pedidos (`LTRIM`) |
-| `lpu:ranking:products` | Sorted Set | — | `product_id` → unidades vendidas |
-| `lpu:seq:order` | String | — | Contador atómico de folios (`INCR`) |
-
----
-
-## 7. Pruebas automáticas
-
-```bash
-pip install fakeredis
+```powershell
+$env:TEST_PG_DSN = "postgresql://lpu_app:...@HOST:5432/lionpickup_test?sslmode=require"
+$env:TEST_PG_ADMIN_DSN = "postgresql://lpu_admin:...@HOST:5432/lionpickup_test?sslmode=require"
 python tests/smoke_test.py
 ```
 
-Recorre las cuatro operaciones CRUD, la expiración por TTL, la reserva y
-devolución de inventario, la reconciliación de apartados vencidos y las
-consultas de ranking. No consume la instancia de la nube: usa una base en
-memoria.
-
----
-
-## 8. Manejo de credenciales
-
-- Todas las credenciales viven en `.env`, fuera del control de versiones.
-- `app/config.py` es el único módulo que lee variables de entorno.
-- `.env.example` documenta las variables sin exponer valores reales.
+Cubre: ACL de Redis, sincronización, transacción de pedido e idempotencia,
+ROLLBACK ante falta de stock, cancelación y reconciliación sin devoluciones
+dobles, recuperación de liberaciones abandonadas, permisos de PostgreSQL,
+concurrencia en ambas bases, uso de índices y respaldo/restauración de Redis.
