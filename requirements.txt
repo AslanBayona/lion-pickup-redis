@@ -1,2 +1,6 @@
 redis==5.2.1
 python-dotenv==1.0.1
+psycopg[binary]==3.3.9
+# Solo para tests/smoke_test.py
+fakeredis==2.40.0
+lupa==2.8

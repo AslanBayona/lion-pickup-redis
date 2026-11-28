@@ -60,6 +60,15 @@ def hold(order_id: str) -> str:
     return f"{PREFIX}:hold:{order_id}"
 
 
+def hold_items(order_id: str) -> str:
+    """Copia SIN TTL de los items del apartado.
+
+    El hash lpu:hold:{id} desaparece al vencer; esta copia permite devolver
+    el inventario al reconciliar. Se borra cuando el apartado se resuelve.
+    """
+    return f"{PREFIX}:hold:{order_id}:items"
+
+
 def holds_index() -> str:
     """Set con los apartados emitidos, usado para reconciliar vencidos."""
     return f"{PREFIX}:holds"
